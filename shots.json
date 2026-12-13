@@ -1,5 +1,6 @@
 [
-  { "name": "1-start.jpg", "query": "?shot=start&seed=1" },
-  { "name": "2-play.jpg", "query": "?shot=play&seed=1" },
-  { "name": "3-end.jpg", "query": "?shot=end&seed=1" }
+  { "name": "1-cover-golden-fight.jpg", "query": "?shot=cover&seed=17" },
+  { "name": "2-strike-cast-shallows.jpg", "query": "?shot=bite&seed=17" },
+  { "name": "3-trophy-landing-night.jpg", "query": "?shot=trophy&seed=17" },
+  { "name": "4-wharf-shop-ledger.jpg", "query": "?shot=wharf&seed=17" }
 ]

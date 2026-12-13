@@ -1,134 +1,117 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Main browser entry point for Saltbell Sound: bootstraps canvas scaling, 60fps fixed-step
+// simulation, keyboard + mouse input, WebAudio events, and deterministic ?shot= staging.
+
+import { SIM, VIEW } from './config.js';
+import { createWorld } from './world.js';
+import { createInputController } from './input.js';
+import { createAudioEngine } from './audio.js';
+import { renderGameFrame } from './render.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+const canvas = document.getElementById('game');
+const statusEl = document.getElementById('status');
+const ctx = canvas.getContext('2d');
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const shotName = params.get('shot');
+const seedParam = Number(params.get('seed'));
+const seed = Number.isFinite(seedParam) && seedParam > 0 ? seedParam : 17;
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const world = createWorld(seed);
+const audio = createAudioEngine();
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+let lastAnnounced = '';
+
+function resizeCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = VIEW.width * dpr;
+  canvas.height = VIEW.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function handleAudioEvents(events, dt) {
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev === 'cast') audio.playCast();
+    else if (ev === 'splash') audio.playSplash(1.0);
+    else if (ev === 'nibble') audio.playNibble();
+    else if (ev === 'bite') audio.playBite();
+    else if (ev === 'hookset') audio.playHookset();
+    else if (ev === 'breach') audio.playSplash(1.35);
+    else if (ev === 'reel') audio.playReelTick(world.state.tension, dt);
+    else if (ev === 'snap') audio.playSnap();
+    else if (ev === 'landed') audio.playLanded(false);
+    else if (ev === 'trophy') audio.playLanded(true);
+    else if (ev === 'coin') audio.playCoin();
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+function updateAriaStatus() {
+  const st = world.state;
+  const msg = `Saltbell Sound: Day ${st.day}, ${st.spot.name}, ${st.timeWindow.label}, ${st.dayLog.length} fish caught, $${st.coins} coins.`;
+  if (msg !== lastAnnounced && statusEl) {
+    lastAnnounced = msg;
+    statusEl.textContent = msg;
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
+const inputController = createInputController(canvas, {
+  onCanvasClick(x, y) {
+    audio.unlock();
+    return world.handleCanvasClick(x, y);
+  },
+  onToggleWharf() {
+    audio.unlock();
+    world.toggleWharf();
+  },
+  onCycleSpot() {
+    audio.unlock();
+    world.cycleSpot();
+  },
+  onAdvanceTime() {
+    audio.unlock();
+    world.advanceTimeWindow();
+  },
+  onSelectLureIndex(idx) {
+    audio.unlock();
+    world.selectLureIndex(idx);
+  },
+  onToggleMute() {
+    audio.toggleMute();
+  },
+  onCloseOverlay() {
+    world.closeOverlay();
+  },
+});
+
+if (shotName) {
+  stageShot(shotName, world);
+  renderGameFrame(ctx, world.state, world.getRig());
+  updateAriaStatus();
+} else {
+  let lastTime = performance.now();
   let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
 
   function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+    accumulator += dt;
+
+    while (accumulator >= SIM.step) {
+      const sampled = inputController.sample();
+      const events = world.step(SIM.step, sampled);
+      handleAudioEvents(events, SIM.step);
+      inputController.clearTransient();
+      accumulator -= SIM.step;
     }
-    renderer.draw(world.state, screen, best);
+
+    renderGameFrame(ctx, world.state, world.getRig());
+    updateAriaStatus();
+    requestAnimationFrame(frame);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
